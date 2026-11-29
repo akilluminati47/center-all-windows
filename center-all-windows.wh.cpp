@@ -2,7 +2,7 @@
 // @id              center-all-windows
 // @name            Center Window Menu Item
 // @description     Adds "Center" to title-bar and taskbar menus, a hotkey, and optional auto-centering
-// @version         1.7
+// @version         1.7.1
 // @author          akilluminati47
 // @github          https://github.com/akilluminati47
 // @include         *
@@ -572,13 +572,19 @@ DWORD WINAPI HostThread(LPVOID ready) {
 // The taskbar's "Close window" sends SC_CLOSE with SendNotifyMessage. While
 // the taskbar item is armed, the window is centered instead and the close is
 // never sent; it reports success, so the taskbar doesn't try another way.
+// File Explorer folders opened from the taskbar are explorer's own windows:
+// those count too, as long as they're windows a user would center (not the
+// taskbar, the desktop, or the mod's own window).
 bool CenterInsteadOfClose(HWND h, UINT m, WPARAM w) {
     if (GetTickCount64() > g_armedUntil.load()) {
         return false;
     }
     bool close = (m == WM_SYSCOMMAND && (w & 0xFFF0) == SC_CLOSE) || m == WM_CLOSE;
     DWORD pid = 0;
-    if (!close || !GetWindowThreadProcessId(h, &pid) || pid == GetCurrentProcessId()) {
+    if (!close || !GetWindowThreadProcessId(h, &pid)) {
+        return false;
+    }
+    if (pid == GetCurrentProcessId() && (h == g_hostWnd || !IsCenterable(h))) {
         return false;
     }
     Wh_Log(L"Center instead of close: %p", h);
