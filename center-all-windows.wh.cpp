@@ -2,7 +2,7 @@
 // @id              center-all-windows
 // @name            Center Window Menu Item
 // @description     Adds "Center" to title-bar and taskbar menus, a hotkey, and optional auto-centering
-// @version         1.6
+// @version         1.7
 // @author          akilluminati47
 // @github          https://github.com/akilluminati47
 // @include         *
@@ -204,6 +204,64 @@ LRESULT WINAPI DefDlgProcA_Hook(HWND h, UINT m, WPARAM w, LPARAM l) {
     return HandleDefWindowProc(DefDlgProcA_Original, h, m, w, l);
 }
 
+// Custom title bars show the system menu themselves: Settings and other Store
+// apps (ApplicationFrameHost gets the right-click on a child window and calls
+// TrackPopupMenu), and others like them. Such a menu (it has Move and Close)
+// gets Center too; when it's picked the window is centered and the caller is
+// told nothing was picked. Only with TPM_RETURNCMD, where the caller acts on
+// the returned command; without it the command reaches DefWindowProc above.
+HWND AddCenterToSystemMenu(HMENU menu, UINT flags, HWND owner) {
+#ifdef WH_TEST
+    Wh_Log(L"TrackPopupMenu: flags %x owner %p root %p close %x move %x centerable %d", flags, owner,
+           owner ? GetAncestor(owner, GA_ROOT) : nullptr, GetMenuState(menu, SC_CLOSE, MF_BYCOMMAND),
+           GetMenuState(menu, SC_MOVE, MF_BYCOMMAND), owner ? IsCenterable(GetAncestor(owner, GA_ROOT)) : 0);
+#endif
+    if (!(flags & TPM_RETURNCMD) || !menu || !owner ||
+        GetMenuState(menu, SC_CLOSE, MF_BYCOMMAND) == (UINT)-1 ||
+        GetMenuState(menu, SC_MOVE, MF_BYCOMMAND) == (UINT)-1) {
+        return nullptr;
+    }
+    HWND root = GetAncestor(owner, GA_ROOT);
+    if (!IsCenterable(root)) {
+        return nullptr;
+    }
+    if (GetMenuState(menu, kCenterCmd, MF_BYCOMMAND) == (UINT)-1) {
+        InsertMenuW(menu, SC_CLOSE, MF_BYCOMMAND, kCenterCmd, L"Center");
+    }
+    return root;
+}
+
+using TrackPopupMenuEx_t = BOOL(WINAPI*)(HMENU, UINT, int, int, HWND, LPTPMPARAMS);
+TrackPopupMenuEx_t TrackPopupMenuEx_Original;
+BOOL WINAPI TrackPopupMenuEx_Hook(HMENU menu, UINT flags, int x, int y, HWND owner, LPTPMPARAMS params) {
+    HWND target = AddCenterToSystemMenu(menu, flags, owner);
+    BOOL result = TrackPopupMenuEx_Original(menu, flags, x, y, owner, params);
+#ifdef WH_TEST
+    Wh_Log(L"TrackPopupMenuEx -> %x (target %p)", result, target);
+#endif
+    if (target && (UINT)result == kCenterCmd) {
+        CenterWindow(target);
+        return 0;
+    }
+    return result;
+}
+
+using TrackPopupMenu_t = BOOL(WINAPI*)(HMENU, UINT, int, int, int, HWND, const RECT*);
+TrackPopupMenu_t TrackPopupMenu_Original;
+BOOL WINAPI TrackPopupMenu_Hook(HMENU menu, UINT flags, int x, int y, int reserved, HWND owner,
+                                const RECT* rect) {
+    HWND target = AddCenterToSystemMenu(menu, flags, owner);
+    BOOL result = TrackPopupMenu_Original(menu, flags, x, y, reserved, owner, rect);
+#ifdef WH_TEST
+    Wh_Log(L"TrackPopupMenu -> %x (target %p)", result, target);
+#endif
+    if (target && (UINT)result == kCenterCmd) {
+        CenterWindow(target);
+        return 0;
+    }
+    return result;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // explorer.exe: a hidden window for the hotkey and the taskbar item's signal
 
@@ -212,6 +270,37 @@ constexpr UINT WM_APP_SETTINGS = WM_APP + 1;
 constexpr UINT WM_APP_QUIT = WM_APP + 2;
 // A taskbar "Close" this soon after the item was picked becomes "Center".
 constexpr ULONGLONG kArmMs = 1500;
+// WM_COPYDATA from the taskbar menu: center the Store app with this name.
+constexpr ULONG_PTR kCopyCenterStoreApp = 0xCE01;
+
+// Store apps (Settings, Calculator, ...) live in ApplicationFrameHost frames,
+// and the taskbar's "Close" doesn't reach them as a window message (their
+// host closes the app), so the armed Close below can't catch it. The taskbar
+// menu asks for these by the app name it shows instead: frames titled with it
+// are centered, and the first is brought up, which also closes the menu.
+bool CenterStoreAppWindows(PCWSTR name) {
+    HWND first = nullptr;
+    for (HWND h = nullptr; (h = FindWindowExW(nullptr, h, L"ApplicationFrameWindow", nullptr));) {
+        WCHAR title[256];
+        BOOL cloaked = FALSE;
+        if (!IsWindowVisible(h) || !GetWindowTextW(h, title, ARRAYSIZE(title)) || wcscmp(title, name) != 0) {
+            continue;
+        }
+        DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+        if (cloaked) {
+            continue;  // another desktop, or the app is suspended
+        }
+        Wh_Log(L"Center Store app window %p (%s)", h, name);
+        CenterFromExplorer(h);
+        if (!first) {
+            first = h;
+        }
+    }
+    if (first) {
+        SetForegroundWindow(first);
+    }
+    return first != nullptr;
+}
 
 std::atomic<ULONGLONG> g_armedUntil{0};
 HANDLE g_hostThread;
@@ -370,6 +459,16 @@ LRESULT CALLBACK HostWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_armedUntil = GetTickCount64() + kArmMs;
         return 0;
     }
+    if (m == WM_COPYDATA) {
+        auto* data = (const COPYDATASTRUCT*)l;
+        if (data && data->dwData == kCopyCenterStoreApp && data->lpData && data->cbData >= sizeof(WCHAR) &&
+            data->cbData <= 512 * sizeof(WCHAR)) {
+            std::wstring name((PCWSTR)data->lpData, data->cbData / sizeof(WCHAR));
+            name.resize(wcsnlen(name.c_str(), name.size()));
+            return CenterStoreAppWindows(name.c_str()) ? 1 : 0;
+        }
+        return 0;
+    }
     if (m == WM_TIMER && w == kShellTimer) {
         KillTimer(h, kShellTimer);
         KeepShellRunning();
@@ -428,6 +527,7 @@ DWORD WINAPI HostThread(LPVOID ready) {
     if (g_hostWnd) {
         // The taskbar menu runs in an app container, below explorer.
         ChangeWindowMessageFilterEx(g_hostWnd, WM_APP_ARM, MSGFLT_ALLOW, nullptr);
+        ChangeWindowMessageFilterEx(g_hostWnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
         RegisterHotkeyFromSettings();
         UpdateAutoCenter();
         // Not right away: at sign-in Windows starts it by itself.
@@ -657,6 +757,11 @@ struct ListState {
     winrt::event_token unloadedToken{};
     wf::IInspectable pressedHandler{nullptr};
     wf::IInspectable keyHandler{nullptr};
+    wf::IInspectable previewKeyHandler{nullptr};
+    // Item clicks turned off for this menu (a Store app was centered).
+    bool clickBlocked = false;
+    // Enter/Space on the row already handled as a Store app.
+    bool keyHandled = false;
     // A timer, not a queued callback: it can be stopped before unloading.
     winrt::Windows::System::DispatcherQueueTimer updateTimer{nullptr};
     winrt::event_token updateTick{};
@@ -849,10 +954,90 @@ void Arm() {
     }
 }
 
+// Store apps: their Close can't be turned into Center (see
+// CenterStoreAppWindows), so explorer centers them now by the app name the
+// menu's first row shows. True if it did; the row's click must then be
+// dropped, or the app would close.
+bool CenterStoreApp() {
+    auto* st = g_list;
+    auto list = st ? st->list.get() : nullptr;
+    if (!list) {
+        return false;
+    }
+    int close, copy;
+    FindCloseRows(*st, list, &close, &copy);
+    if (close <= 0) {
+        return false;  // no app row above Close
+    }
+    auto nameText = GetRowTexts(list, 0).name;
+    winrt::hstring name = nameText ? nameText.Text() : winrt::hstring();
+    HWND host = FindWindowW(kHostClass, nullptr);
+    if (name.empty() || !host) {
+        return false;
+    }
+    // Explorer brings the window up, which also closes the menu.
+    DWORD explorer = 0;
+    if (GetWindowThreadProcessId(host, &explorer)) {
+        AllowSetForegroundWindow(explorer);
+    }
+    COPYDATASTRUCT data{kCopyCenterStoreApp, (DWORD)((name.size() + 1) * sizeof(WCHAR)), (PVOID)name.c_str()};
+    DWORD_PTR centered = 0;
+    if (!SendMessageTimeoutW(host, WM_COPYDATA, 0, (LPARAM)&data, SMTO_ABORTIFHUNG, 500, &centered)) {
+        Wh_Log(L"Couldn't reach explorer (%u)", GetLastError());
+        return false;
+    }
+    Wh_Log(L"Store app '%s': %s", name.c_str(), centered == 1 ? L"centered" : L"not one");
+    return centered == 1;
+}
+
+// The rows open what they show when clicked (ItemClick); turned back on when
+// the menu gets new rows.
+void BlockRowClicks() {
+    auto* st = g_list;
+    auto list = st ? st->list.get() : nullptr;
+    if (list && list.IsItemClickEnabled()) {
+        list.IsItemClickEnabled(false);
+        st->clickBlocked = true;
+    }
+}
+
+void UnblockRowClicks(ListState& st) {
+    if (st.clickBlocked) {
+        st.clickBlocked = false;
+        if (auto list = st.list.get()) {
+            list.IsItemClickEnabled(true);
+        }
+    }
+}
+
 void OnListPointerPressed(wf::IInspectable const&, wux::Input::PointerRoutedEventArgs const& args) {
     try {
         if (IsInCenterRow(args.OriginalSource().try_as<wux::DependencyObject>())) {
-            Arm();
+            // The click happens on release, after this.
+            if (CenterStoreApp()) {
+                BlockRowClicks();
+            } else {
+                Arm();
+            }
+        }
+    } catch (...) {
+    }
+}
+
+bool IsActivateKey(wux::Input::KeyRoutedEventArgs const& args) {
+    auto key = args.Key();
+    return key == winrt::Windows::System::VirtualKey::Enter || key == winrt::Windows::System::VirtualKey::Space;
+}
+
+// Before the row sees the key: a Store app centered here never gets Close.
+void OnListPreviewKeyDown(wf::IInspectable const&, wux::Input::KeyRoutedEventArgs const& args) {
+    try {
+        if (IsActivateKey(args) && IsInCenterRow(args.OriginalSource().try_as<wux::DependencyObject>()) &&
+            CenterStoreApp()) {
+            args.Handled(true);
+            if (auto* st = g_list) {
+                st->keyHandled = true;
+            }
         }
     } catch (...) {
     }
@@ -860,10 +1045,11 @@ void OnListPointerPressed(wf::IInspectable const&, wux::Input::PointerRoutedEven
 
 void OnListKeyDown(wf::IInspectable const&, wux::Input::KeyRoutedEventArgs const& args) {
     try {
-        auto key = args.Key();
-        if ((key == winrt::Windows::System::VirtualKey::Enter ||
-             key == winrt::Windows::System::VirtualKey::Space) &&
-            IsInCenterRow(args.OriginalSource().try_as<wux::DependencyObject>())) {
+        if (auto* st = g_list; st && st->keyHandled) {
+            st->keyHandled = false;
+            return;
+        }
+        if (IsActivateKey(args) && IsInCenterRow(args.OriginalSource().try_as<wux::DependencyObject>())) {
             Arm();
         }
     } catch (...) {
@@ -914,6 +1100,8 @@ void DetachList(ListState& st) {
     list.Unloaded(st.unloadedToken);
     list.RemoveHandler(wux::UIElement::PointerPressedEvent(), st.pressedHandler);
     list.RemoveHandler(wux::UIElement::KeyDownEvent(), st.keyHandler);
+    list.RemoveHandler(wux::UIElement::PreviewKeyDownEvent(), st.previewKeyHandler);
+    UnblockRowClicks(st);
 
     // Leave the menu as Windows made it.
     int close, copy;
@@ -967,6 +1155,7 @@ void AttachList(wuxc::ListViewBase const& list) {
             WatchItems();
             if (auto* st = g_list) {
                 try {
+                    UnblockRowClicks(*st);  // a new menu
                     UpdateList(*st);
                 } catch (...) {
                     Wh_Log(L"Update error %08X", (unsigned)winrt::to_hresult());
@@ -982,10 +1171,13 @@ void AttachList(wuxc::ListViewBase const& list) {
     // handledEventsToo: the rows handle these themselves.
     st.pressedHandler = winrt::box_value(wux::Input::PointerEventHandler(&OnListPointerPressed));
     st.keyHandler = winrt::box_value(wux::Input::KeyEventHandler(&OnListKeyDown));
+    st.previewKeyHandler = winrt::box_value(wux::Input::KeyEventHandler(&OnListPreviewKeyDown));
     list.AddHandler(wux::UIElement::PointerPressedEvent(), st.pressedHandler, true);
     list.AddHandler(wux::UIElement::KeyDownEvent(), st.keyHandler, true);
+    list.AddHandler(wux::UIElement::PreviewKeyDownEvent(), st.previewKeyHandler, true);
     g_listAttached = true;
-    Wh_Log(L"Attached to the taskbar menu");
+    Wh_Log(L"Attached to the taskbar menu (item clicks %d, selection mode %d)", list.IsItemClickEnabled(),
+           (int)list.SelectionMode());
     ScheduleUpdate();
 }
 
@@ -1748,6 +1940,8 @@ BOOL Wh_ModInit() {
     Wh_SetFunctionHook((void*)DefWindowProcA, (void*)DefWindowProcA_Hook, (void**)&DefWindowProcA_Original);
     Wh_SetFunctionHook((void*)DefDlgProcW, (void*)DefDlgProcW_Hook, (void**)&DefDlgProcW_Original);
     Wh_SetFunctionHook((void*)DefDlgProcA, (void*)DefDlgProcA_Hook, (void**)&DefDlgProcA_Original);
+    Wh_SetFunctionHook((void*)TrackPopupMenuEx, (void*)TrackPopupMenuEx_Hook, (void**)&TrackPopupMenuEx_Original);
+    Wh_SetFunctionHook((void*)TrackPopupMenu, (void*)TrackPopupMenu_Hook, (void**)&TrackPopupMenu_Original);
 
     if (g_role == Role::Explorer) {
         Wh_SetFunctionHook((void*)SendNotifyMessageW, (void*)SendNotifyMessageW_Hook,

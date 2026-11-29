@@ -7,6 +7,6 @@ Windhawk mod. Centers a window on its screen:
 - **Ctrl+Alt+C** centers the window in front
 - **Auto-center** (off by default) centers new windows as they open
 
-Works on admin windows and dialogs too. After sign-in it keeps trying until the taskbar menu is hooked, so no off/on toggle is needed.
+Works on admin windows, dialogs and Store apps like Settings too. After sign-in it keeps trying until the taskbar menu is hooked, so no off/on toggle is needed.
 
 Install: paste `center-all-windows.wh.cpp` into Windhawk → Create a new mod → Compile.
