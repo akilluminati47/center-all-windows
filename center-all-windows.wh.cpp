@@ -2,7 +2,7 @@
 // @id              center-all-windows
 // @name            Center Window Menu Item
 // @description     Adds "Center" to title-bar and taskbar menus, a hotkey, and optional auto-centering
-// @version         1.7.1
+// @version         1.7.2
 // @author          akilluminati47
 // @github          https://github.com/akilluminati47
 // @include         *
@@ -35,6 +35,7 @@ Works on admin windows (Task Manager, admin terminals) and dialogs too.
 */
 // ==/WindhawkModSettings==
 
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <shobjidl.h>
 #include <tlhelp32.h>
@@ -1087,6 +1088,128 @@ void WatchItems() {
     }
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// The menu stays above the taskbar (1.7.2)
+//
+// The menu sizes and places its window from the rows it has. When the Center
+// row comes in after that, Windows grows the window from its top, so the row
+// ends up over the taskbar, on the button that was clicked (and Windows places
+// some menus a few px low by itself, e.g. Edge's). The menu's window never
+// crosses a bottom taskbar's edge: it's moved up to end on it, in the same move.
+
+using SetWindowSubclass_t = decltype(&SetWindowSubclass);
+using RemoveWindowSubclass_t = decltype(&RemoveWindowSubclass);
+using DefSubclassProc_t = decltype(&DefSubclassProc);
+SetWindowSubclass_t g_setSubclass;
+RemoveWindowSubclass_t g_removeSubclass;
+DefSubclassProc_t g_defSubclassProc;
+constexpr UINT_PTR kMenuSubclassId = 0xCE0;
+
+// The menu's window. Touched only from its own thread.
+HWND g_menuWindow;
+
+// For a window crossing a bottom taskbar's inner edge: the y that ends it on
+// that edge. False if it doesn't cross one.
+bool AboveTaskbarY(RECT const& r, int* y) {
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mi) ||
+        mi.rcWork.bottom >= mi.rcMonitor.bottom) {
+        return false;  // no bottom taskbar
+    }
+    LONG edge = mi.rcWork.bottom;
+    if (r.top >= edge || r.bottom <= edge) {
+        return false;
+    }
+    *y = (int)std::max<LONG>(mi.rcMonitor.top, edge - (r.bottom - r.top));
+    return *y != r.top;
+}
+
+LRESULT CALLBACK MenuWindowProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) {
+    if (m == WM_WINDOWPOSCHANGING) {
+        auto* wp = (WINDOWPOS*)l;
+        RECT now;
+        int y;
+        if ((wp->flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE) && GetWindowRect(h, &now)) {
+            RECT to = now;
+            if (!(wp->flags & SWP_NOMOVE)) {
+                OffsetRect(&to, wp->x - now.left, wp->y - now.top);
+            }
+            if (!(wp->flags & SWP_NOSIZE)) {
+                to.right = to.left + wp->cx;
+                to.bottom = to.top + wp->cy;
+            }
+            if (AboveTaskbarY(to, &y)) {
+                Wh_Log(L"Menu at y %ld-%ld: moved up %ld px", to.top, to.bottom, to.top - y);
+                wp->x = to.left;
+                wp->y = y;
+                wp->flags &= ~SWP_NOMOVE;
+            }
+        }
+    } else if (m == WM_WINDOWPOSCHANGED) {
+        // A move made without WINDOWPOSCHANGING (SWP_NOSENDCHANGING). Once:
+        // never again from inside its own correction.
+        static bool correcting;
+        RECT now;
+        int y;
+        if (!correcting && GetWindowRect(h, &now) && AboveTaskbarY(now, &y)) {
+            Wh_Log(L"Menu ended at y %ld-%ld: moved up %ld px", now.top, now.bottom, now.top - y);
+            correcting = true;
+            SetWindowPos(h, nullptr, now.left, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            correcting = false;
+        }
+    } else if (m == WM_NCDESTROY) {
+        g_removeSubclass(h, MenuWindowProc, id);
+        g_menuWindow = nullptr;
+    }
+    return g_defSubclassProc(h, m, w, l);
+}
+
+BOOL CALLBACK FindCoreWindow(HWND h, LPARAM p) {
+    WCHAR cls[64];
+    if (GetClassNameW(h, cls, ARRAYSIZE(cls)) && _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0) {
+        *(HWND*)p = h;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+// On the list's thread: the menu's window is this thread's CoreWindow.
+void HookMenuWindow() {
+    if (g_menuWindow) {
+        return;
+    }
+    if (!g_setSubclass) {
+        HMODULE comctl = LoadLibraryW(L"comctl32.dll");
+        if (!comctl) {
+            return;
+        }
+        g_removeSubclass = (RemoveWindowSubclass_t)GetProcAddress(comctl, "RemoveWindowSubclass");
+        g_defSubclassProc = (DefSubclassProc_t)GetProcAddress(comctl, "DefSubclassProc");
+        if (!g_removeSubclass || !g_defSubclassProc) {
+            return;
+        }
+        g_setSubclass = (SetWindowSubclass_t)GetProcAddress(comctl, "SetWindowSubclass");
+    }
+    HWND h = nullptr;
+    EnumThreadWindows(GetCurrentThreadId(), FindCoreWindow, (LPARAM)&h);
+    if (!h || !g_setSubclass) {
+        return;
+    }
+    if (g_setSubclass(h, MenuWindowProc, kMenuSubclassId, 0)) {
+        g_menuWindow = h;
+        Wh_Log(L"Watching the menu window %p", h);
+    }
+}
+
+// Only on the window's own thread (elsewhere it's left to the unload, which
+// runs this on every UI thread the mod used).
+void UnhookMenuWindow() {
+    if (g_menuWindow && GetWindowThreadProcessId(g_menuWindow, nullptr) == GetCurrentThreadId()) {
+        g_removeSubclass(g_menuWindow, MenuWindowProc, kMenuSubclassId);
+        g_menuWindow = nullptr;
+    }
+}
+
 void DetachList(ListState& st) {
     if (st.updateTimer) {
         st.updateTimer.Stop();
@@ -1181,6 +1304,7 @@ void AttachList(wuxc::ListViewBase const& list) {
     list.AddHandler(wux::UIElement::PointerPressedEvent(), st.pressedHandler, true);
     list.AddHandler(wux::UIElement::KeyDownEvent(), st.keyHandler, true);
     list.AddHandler(wux::UIElement::PreviewKeyDownEvent(), st.previewKeyHandler, true);
+    HookMenuWindow();
     g_listAttached = true;
     Wh_Log(L"Attached to the taskbar menu (item clicks %d, selection mode %d)", list.IsItemClickEnabled(),
            (int)list.SelectionMode());
@@ -1905,6 +2029,7 @@ void UninitShell() {
             if (g_listThread == GetCurrentThreadId()) {
                 UninitListThread();
             }
+            UnhookMenuWindow();
             DrainReleases();
             if (t_releaseTimer) {
                 t_releaseTimer->timer.Stop();
