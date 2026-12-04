@@ -2,11 +2,13 @@
 
 Windhawk mod. Centers a window on its screen:
 
+![Center in the title-bar menu and the taskbar menu](https://raw.githubusercontent.com/akilluminati47/windhawk-mods/center-all-windows-assets/center-menus.png)
+
 - Right-click its title bar → **Center**
-- Right-click its taskbar button → **Center window**
+- Right-click its taskbar button → **Center window** (**Center all windows** for a group)
 - **Ctrl+Alt+C** centers the window in front
 - **Auto-center** (off by default) centers new windows as they open
 
-Works on admin windows, dialogs and Store apps like Settings too. After sign-in it keeps trying until the taskbar menu is hooked, so no off/on toggle is needed.
+Works on admin windows, dialogs and Store apps like Settings too. The first taskbar menu after the mod starts has no Center row; the next ones do.
 
 Install: paste `center-all-windows.wh.cpp` into Windhawk → Create a new mod → Compile.
